@@ -1,0 +1,135 @@
+name: Build friend-fixed Dopamine-roothide (verbatim source)
+
+# This workflow ONLY compiles the source that is committed to THIS repository.
+# It does not apply patches, does not inject a kernel index, and does not
+# clone the upstream repository. The bundled .github/workflows/main.yml is
+# intentionally left untouched and is not used here (it checks out upstream).
+on:
+  workflow_dispatch:
+    inputs:
+      make_release:
+        description: "Publish the IPA/TIPA to this repository's Releases"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: friend-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Xcode 26 / Apple clang 21 segfaults while linking watchdoghook.dylib.
+    # Xcode 16.4 on macos-15 is the toolchain this 3.0.13-30 source targets.
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Xcode setup
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '16.4'
+
+      - name: Checkout this repository (verbatim friend source)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          # Submodule contents (ChOma, XPF, opainject, litehook, libkfd) are
+          # already part of the supplied source archive, so no git submodule
+          # operations are performed and no upstream repository is fetched.
+
+      - name: Verify the checked-out source is the untouched friend build
+        run: |
+          set -ex
+          test -f Application/Dopamine/Dependencies/libgrabkernel2.a
+          test -f Application/Dopamine/Dependencies/libpartial.a
+          test -f BaseBin/_external/libgrabkernel2/src/grabkernel.m
+          test -f BaseBin/_external/partial/src/partial.m
+          test -f BaseBin/_external/build/libgrabkernel2.a
+          test -f README_FIX.md
+          test -f CHANGES.patch
+          # No CN-side kernel index or injected runtime header may be present.
+          test ! -e KernelIndex.plist
+          test ! -e Tools/DO_CN_KernelSource.h
+          shasum -a 256 Application/Dopamine/Dependencies/libgrabkernel2.a \
+                        Application/Dopamine/Dependencies/libpartial.a
+          echo "APP_VERSION=$(cat ./BaseBin/_external/basebin/.version)-$(cat ./BaseBin/_external/basebin/.version-roothide)" >> "$GITHUB_ENV"
+
+      - name: Install Procursus toolchain
+        uses: dhinakg/procursus-action@main
+        with:
+          packages: ldid findutils sed coreutils make
+
+      - name: Install build dependencies
+        run: |
+          set -e
+          brew install make libarchive
+          echo "PATH=$(brew --prefix make)/libexec/gnubin:$PATH" >> "$GITHUB_ENV"
+
+      - name: Install THEOS
+        run: |
+          set -ex
+          export THEOS="$GITHUB_WORKSPACE/theos"
+          curl -fsSL https://raw.githubusercontent.com/roothide/theos/master/bin/install-theos > install-theos.sh
+          gsed -E "/^\s*get_theos\s*$/,+1 s/^(\s*)(get_sdks)\s*$/\1mkdir -p \${THEOS}\/sdks\n\1touch \${THEOS}\/sdks\/sdk\n\1\2/g" -i install-theos.sh
+          bash install-theos.sh
+          mkdir -p "$THEOS/sdks"
+          curl -fL https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz \
+            -o "$THEOS/sdks/iPhoneOS16.5.sdk.tar.xz"
+          if command -v xz >/dev/null 2>&1; then
+            xz -dk "$THEOS/sdks/iPhoneOS16.5.sdk.tar.xz"
+            tar -xf "$THEOS/sdks/iPhoneOS16.5.sdk.tar" -C "$THEOS/sdks"
+            rm -f "$THEOS/sdks/iPhoneOS16.5.sdk.tar"
+          else
+            tar -xf "$THEOS/sdks/iPhoneOS16.5.sdk.tar.xz" -C "$THEOS/sdks"
+          fi
+          rm -f "$THEOS/sdks/iPhoneOS16.5.sdk.tar.xz"
+          ls -la "$THEOS/sdks"
+
+      - name: Build and install trustcache
+        run: |
+          set -ex
+          git clone --depth 1 https://github.com/CRKatri/trustcache.git trustcache-build
+          cd trustcache-build
+          export CFLAGS="$CFLAGS -I$(brew --prefix openssl)/include -arch arm64"
+          export LDFLAGS="$LDFLAGS -L$(brew --prefix openssl)/lib -arch arm64"
+          gmake -j"$(sysctl -n hw.logicalcpu)" OPENSSL=1
+          sudo cp trustcache /opt/procursus/bin/
+
+      - name: Build (BaseBin -> Packages -> Application)
+        run: |
+          set -ex
+          export THEOS="$GITHUB_WORKSPACE/theos"
+          # The root Makefile runs the three stages in the order required by
+          # README_FIX.md: BaseBin, then Packages, then Application.
+          gmake -j"$(sysctl -n hw.logicalcpu)" NIGHTLY=1
+          ls -lh ./Application/Dopamine-roothide-"$APP_VERSION".ipa \
+                 ./Application/Dopamine-roothide-"$APP_VERSION".tipa
+          test -d ./Application/build/Build/Products/Debug-iphoneos/Dopamine.app
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Dopamine-roothide-${{ env.APP_VERSION }}-friend
+          path: |
+            ${{ github.workspace }}/Application/Dopamine-roothide-${{ env.APP_VERSION }}.ipa
+            ${{ github.workspace }}/Application/Dopamine-roothide-${{ env.APP_VERSION }}.tipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        if: inputs.make_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: friend-${{ env.APP_VERSION }}-${{ github.run_number }}
+          name: Dopamine-roothide ${{ env.APP_VERSION }} (friend-fixed source, build ${{ github.run_number }})
+          body: |
+            Verbatim build of the supplied `Dopamine-roothide-src-fixed-3.0.13-30` source.
+            No source file is modified, no kernel index is injected, and no CN-side
+            kernel acquisition code is included. Kernel download uses the
+            friend-fixed libgrabkernel2 + libpartial runtime resolve only.
+          files: |
+            ${{ github.workspace }}/Application/Dopamine-roothide-${{ env.APP_VERSION }}.ipa
+            ${{ github.workspace }}/Application/Dopamine-roothide-${{ env.APP_VERSION }}.tipa

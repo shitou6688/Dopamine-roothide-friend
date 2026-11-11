@@ -1,0 +1,117 @@
+diff --git a/Application/Dopamine/Jailbreak/DOEnvironmentManager.m b/Application/Dopamine/Jailbreak/DOEnvironmentManager.m
+index 225e9ef..3a8f9f3 100644
+--- a/Application/Dopamine/Jailbreak/DOEnvironmentManager.m
++++ b/Application/Dopamine/Jailbreak/DOEnvironmentManager.m
+@@ -93,7 +93,20 @@ - (NSString *)privatePrebootPath
+ 
+ - (NSString *)activePrebootPath
+ {
+-    NSString *bootManifestString = [NSString stringWithUTF8String:boot_manifest_hash()];
++    // boot_manifest_hash() returns an empty string when the device tree lookup
++    // yields nothing, which happens before the jailbreak is running and on
++    // firmware whose preboot layout differs. Returning nil here lets callers
++    // skip the preboot candidate instead of building a bogus path.
++    const char *hash = boot_manifest_hash();
++    if (!hash || hash[0] == '\0') {
++        return nil;
++    }
++
++    NSString *bootManifestString = [NSString stringWithUTF8String:hash];
++    if (!bootManifestString.length) {
++        return nil;
++    }
++
+     return [[self privatePrebootPath] stringByAppendingPathComponent:bootManifestString];
+ }
+ 
+@@ -182,6 +195,11 @@ - (NSError *)ensureJailbreakRootExists
+         [_bootstrapper ensurePrivatePrebootIsWritable];
+ 
+         NSString *activePrebootPath = [self activePrebootPath];
++        if (!activePrebootPath.length) {
++            // Without a preboot hash there is nowhere to stage the jailbreak.
++            // Fail with a message instead of building paths off nil.
++            return [NSError errorWithDomain:@"DOPrebootError" code:1 userInfo:@{NSLocalizedDescriptionKey: @"The active preboot volume could not be determined."}];
++        }
+ 
+         NSString *characterSet = @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+         NSUInteger stringLen = 6;
+@@ -704,6 +722,9 @@ - (void)setJailbreakHidden:(BOOL)hidden
+ 
+ - (NSString *)accessibleKernelPath
+ {
++    // Only the download call changed: grab_images now walks every known
++    // firmware link, retries each candidate and verifies the result against the
++    // digest in the BuildManifest. The source order below is untouched.
+     if ([self isInstalledThroughTrollStore] || getuid() == 0) {
+         NSString *kernelcachePath = [[self activePrebootPath] stringByAppendingPathComponent:@"System/Library/Caches/com.apple.kernelcaches/kernelcache"];
+         if ([[NSFileManager defaultManager] fileExistsAtPath:kernelcachePath]) {
+@@ -744,8 +765,9 @@ - (NSString *)accessibleSPTMPath
+     }
+ 
+     if ([self isInstalledThroughTrollStore] || getuid() == 0) {
+-        NSString *sptmPath = [[self activePrebootPath] stringByAppendingPathComponent:@"/usr/standalone/firmware/FUD/Ap,SecurePageTableMonitor.img4"];
+-        if ([[NSFileManager defaultManager] fileExistsAtPath:sptmPath]) {
++        NSString *prebootPath = [self activePrebootPath];
++        NSString *sptmPath = prebootPath ? [prebootPath stringByAppendingPathComponent:@"/usr/standalone/firmware/FUD/Ap,SecurePageTableMonitor.img4"] : nil;
++        if (sptmPath && [[NSFileManager defaultManager] fileExistsAtPath:sptmPath]) {
+             return sptmPath;
+         }
+     }
+@@ -771,8 +793,9 @@ - (NSString *)accessibleTXMPath
+     }
+ 
+     if ([self isInstalledThroughTrollStore] || getuid() == 0) {
+-        NSString *txmPath = [[self activePrebootPath] stringByAppendingPathComponent:@"/usr/standalone/firmware/FUD/Ap,TrustedExecutionMonitor.img4"];
+-        if ([[NSFileManager defaultManager] fileExistsAtPath:txmPath]) {
++        NSString *prebootPath = [self activePrebootPath];
++        NSString *txmPath = prebootPath ? [prebootPath stringByAppendingPathComponent:@"/usr/standalone/firmware/FUD/Ap,TrustedExecutionMonitor.img4"] : nil;
++        if (txmPath && [[NSFileManager defaultManager] fileExistsAtPath:txmPath]) {
+             return txmPath;
+         }
+     }
+diff --git a/BaseBin/libjailbreak/src/util.c b/BaseBin/libjailbreak/src/util.c
+index 3c0ad64..50b4419 100644
+--- a/BaseBin/libjailbreak/src/util.c
++++ b/BaseBin/libjailbreak/src/util.c
+@@ -1415,21 +1415,32 @@ int convert_hex_string_to_data(const char *string, void *outBuf)
+ char *boot_manifest_hash(void)
+ {
+ 	static char *gBuf = NULL;
+-	
++	static char gEmpty[] = "";
++
+ 	static dispatch_once_t onceToken;
+ 	dispatch_once(&onceToken, ^{
+ 		io_registry_entry_t registryEntry = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/chosen");
+ 		if (registryEntry) {
+ 			CFDataRef bootManifestHashData = IORegistryEntryCreateCFProperty(registryEntry, CFSTR("boot-manifest-hash"), NULL, 0);
+-			CFIndex bootManifestHashLength = CFDataGetLength(bootManifestHashData);
++			// Either lookup can come back empty on newer firmware or from a
++			// sandbox without device tree access. Dereferencing the result
++			// unconditionally turned that into a launch-time crash; callers
++			// get an empty string and treat the preboot path as unavailable.
++			if (bootManifestHashData != NULL && CFGetTypeID(bootManifestHashData) == CFDataGetTypeID()) {
++				CFIndex bootManifestHashLength = CFDataGetLength(bootManifestHashData);
++
++				if (bootManifestHashLength > 0) {
++					gBuf = malloc((bootManifestHashLength * 2 * sizeof(char)) + sizeof(char));
++					unsigned char *buf = (unsigned char *)CFDataGetBytePtr(bootManifestHashData);
++					convert_data_to_hex_string(buf, bootManifestHashLength, gBuf);
++				}
+ 
+-			gBuf = malloc((bootManifestHashLength * 2 * sizeof(char)) + sizeof(char));
+-			unsigned char *buf = (unsigned char *)CFDataGetBytePtr(bootManifestHashData);
+-			convert_data_to_hex_string(buf, bootManifestHashLength, gBuf);
++				CFRelease(bootManifestHashData);
++			}
+ 
+-			CFRelease(bootManifestHashData);
++			IOObjectRelease(registryEntry);
+ 		}
+ 	});
+ 
+-	return gBuf;
++	return gBuf ? gBuf : gEmpty;
+ }
+\ No newline at end of file
