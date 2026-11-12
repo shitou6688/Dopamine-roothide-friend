@@ -11,6 +11,7 @@
 #import <UIKit/UIKit.h>
 #endif
 #import <sys/sysctl.h>
+#import <dispatch/dispatch.h>
 #import "utils.h"
 
 #define BASE_URL @"https://api.appledb.dev/ios/"
@@ -31,31 +32,104 @@ static inline NSString *apiURLForBuild(NSString *osStr, NSString *build) {
     return [NSString stringWithFormat:@"https://api.appledb.dev/ios/%@;%@.json", osStr, build];
 }
 
+// Ported from shitou6688/nhwj (src/appledb.m): one shared session, bounded
+// timeouts, retries with backoff, and a semaphore deadline instead of
+// DISPATCH_TIME_FOREVER. The friend build's LOG/ERRLOG helpers are kept.
+static const NSTimeInterval kApiRequestTimeout = 20.0;
+static const NSTimeInterval kApiResourceTimeout = 30.0;
+static const int kApiMaxRetries = 2;
+
+static NSURLSession *sharedApiSession(void) {
+    static NSURLSession *session = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSURLSessionConfiguration *config =
+            [NSURLSessionConfiguration defaultSessionConfiguration];
+        config.timeoutIntervalForRequest = kApiRequestTimeout;
+        config.timeoutIntervalForResource = kApiResourceTimeout;
+        config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        config.waitsForConnectivity = NO;
+        session = [NSURLSession sessionWithConfiguration:config];
+    });
+    return session;
+}
+
 static NSData *makeSynchronousRequest(NSString *url, NSError **error) {
-    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
-    __block NSData *data = nil;
-    __block NSError *taskError = nil;
-    // Ephemeral session: no HSTS/cookie/cache persistence
-    NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+    LOG("[api] >>> GET %s\n", url.UTF8String);
+    if (error) *error = nil;
 
-    NSURLSessionDataTask *task = [session dataTaskWithURL:[NSURL URLWithString:url]
-                                        completionHandler:^(NSData *taskData, NSURLResponse *response, NSError *error) {
-                                            data = taskData;
-                                            taskError = error;
-                                            dispatch_semaphore_signal(semaphore);
-                                        }];
-    [task resume];
+    __block NSError *lastError = nil;
+    for (int attempt = 0; attempt <= kApiMaxRetries; attempt++) {
+        if (attempt > 0) {
+            LOG("[api] retry %d/%d\n", attempt, kApiMaxRetries);
+            [NSThread sleepForTimeInterval:(NSTimeInterval)attempt];
+        }
 
-    dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
-    [session invalidateAndCancel];
+        dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+        __block NSData *data = nil;
+        __block NSHTTPURLResponse *httpResp = nil;
+        __block NSError *taskError = nil;
+        NSDate *start = [NSDate date];
 
-    if (error) {
-        *error = taskError;
+        NSURLSessionDataTask *task =
+            [sharedApiSession() dataTaskWithURL:[NSURL URLWithString:url]
+            completionHandler:^(NSData *taskData, NSURLResponse *response, NSError *err) {
+                data = taskData;
+                if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+                    httpResp = (NSHTTPURLResponse *)response;
+                }
+                taskError = err;
+                dispatch_semaphore_signal(semaphore);
+            }];
+        [task resume];
+
+        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(kApiResourceTimeout + 5) * NSEC_PER_SEC);
+        if (dispatch_semaphore_wait(semaphore, deadline) != 0) {
+            [task cancel];
+            LOG("[api] <<< TIMEOUT (%.1fs)\n", -[start timeIntervalSinceNow]);
+            lastError = [NSError errorWithDomain:NSURLErrorDomain
+                                           code:NSURLErrorTimedOut
+                                       userInfo:@{NSLocalizedDescriptionKey: @"AppleDB request timed out"}];
+            continue;
+        }
+
+        NSTimeInterval elapsed = -[start timeIntervalSinceNow];
+        if (taskError) {
+            LOG("[api] <<< ERROR (%.1fs): %s\n", elapsed,
+                taskError.localizedDescription.UTF8String);
+            lastError = taskError;
+            continue;
+        }
+
+        NSInteger status = httpResp ? httpResp.statusCode : 0;
+        LOG("[api] <<< HTTP %ld (%.1fs, %lu bytes)\n", (long)status, elapsed,
+            (unsigned long)(data ? data.length : 0));
+        if (status == 0 || status >= 400) {
+            lastError = [NSError errorWithDomain:@"appledb"
+                                           code:status
+                                       userInfo:@{NSLocalizedDescriptionKey:
+                                           [NSString stringWithFormat:@"HTTP %ld", (long)status]}];
+            if (status >= 500) continue;
+            if (error) *error = lastError;
+            return nil;
+        }
+        if (!data.length) {
+            lastError = [NSError errorWithDomain:@"appledb"
+                                           code:-1
+                                       userInfo:@{NSLocalizedDescriptionKey: @"Empty AppleDB response"}];
+            continue;
+        }
+        return data;
     }
 
-    return data;
+    if (!lastError) {
+        lastError = [NSError errorWithDomain:NSURLErrorDomain
+                                       code:NSURLErrorTimedOut
+                                   userInfo:@{NSLocalizedDescriptionKey: @"AppleDB request timed out"}];
+    }
+    if (error) *error = lastError;
+    return nil;
 }
 
 // Returns every usable firmware link, in source preference order, as
@@ -178,10 +252,71 @@ static NSArray<NSDictionary *> *firmwareCandidatesFromDirect(NSString *osStr,
     return links;
 }
 
+// Ported from shitou6688/nhwj (src/appledb.m): cache the resolved candidate
+// list in memory and in NSUserDefaults. Once AppleDB has been queried
+// successfully for this <os>_<build>_<model>, later launches and later
+// jailbreaks never need to touch api.appledb.dev again. The cache is written
+// as soon as the links are known, so a failed CDN download does not lose it.
+static NSArray<NSDictionary *> *s_cachedCandidates = nil;
+static NSString *s_cachedCandidatesKey = nil;
+
+static NSString *candidateCacheKey(NSString *osStr, NSString *build,
+                                   NSString *modelIdentifier) {
+    return [NSString stringWithFormat:@"%@_%@_%@", osStr, build, modelIdentifier];
+}
+
+static NSString *candidateDefaultsKey(NSString *cacheKey) {
+    return [@"cached_fw_candidates_" stringByAppendingString:cacheKey];
+}
+
+static NSArray<NSDictionary *> *readPersistedCandidates(NSString *cacheKey) {
+    id stored = [[NSUserDefaults standardUserDefaults]
+                    objectForKey:candidateDefaultsKey(cacheKey)];
+    if (![stored isKindOfClass:[NSArray class]] || ![stored count]) {
+        return nil;
+    }
+    NSMutableArray<NSDictionary *> *validated = [NSMutableArray array];
+    for (id item in (NSArray *)stored) {
+        if ([item isKindOfClass:[NSDictionary class]] &&
+            [item[@"url"] isKindOfClass:[NSString class]] &&
+            [item[@"ota"] isKindOfClass:[NSNumber class]]) {
+            [validated addObject:item];
+        }
+    }
+    return validated.count ? validated : nil;
+}
+
+static void storeCandidates(NSString *cacheKey,
+                            NSArray<NSDictionary *> *candidates) {
+    s_cachedCandidates = candidates;
+    s_cachedCandidatesKey = cacheKey;
+    [[NSUserDefaults standardUserDefaults] setObject:candidates
+                                              forKey:candidateDefaultsKey(cacheKey)];
+}
+
 NSArray<NSDictionary *> *getFirmwareURLCandidatesFor(NSString *osStr,
                                                       NSString *build,
                                                       NSString *modelIdentifier,
                                                       NSError **error) {
+    NSString *cacheKey = candidateCacheKey(osStr, build, modelIdentifier);
+    if (error) *error = nil;
+
+    if (s_cachedCandidates.count &&
+        [s_cachedCandidatesKey isEqualToString:cacheKey]) {
+        LOG("[firmware] in-memory candidate cache hit (%lu links)\n",
+            (unsigned long)s_cachedCandidates.count);
+        return s_cachedCandidates;
+    }
+
+    NSArray<NSDictionary *> *persisted = readPersistedCandidates(cacheKey);
+    if (persisted.count) {
+        LOG("[firmware] persistent candidate cache hit (%lu links)\n",
+            (unsigned long)persisted.count);
+        s_cachedCandidates = persisted;
+        s_cachedCandidatesKey = cacheKey;
+        return persisted;
+    }
+
     NSError *directError = nil;
     NSArray<NSDictionary *> *candidates =
         firmwareCandidatesFromDirect(osStr, build, modelIdentifier, &directError);
@@ -200,6 +335,7 @@ NSArray<NSDictionary *> *getFirmwareURLCandidatesFor(NSString *osStr,
         return nil;
     }
 
+    storeCandidates(cacheKey, candidates);
     return candidates;
 }
 

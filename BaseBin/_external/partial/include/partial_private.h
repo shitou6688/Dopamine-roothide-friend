@@ -9,9 +9,21 @@
 #define partial_private_h
 
 #import <stdint.h>
+#import <stdarg.h>
+#import <stdio.h>
 #import <partial/partial.h>
 
-#define log(fmt, ...)
+// Ported from shitou6688/nhwj: emit partial-zip diagnostics to stdout so the
+// chunk/retry behaviour is observable in device logs.
+static inline void partial_log(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    fprintf(stdout, "[partial] %s\n", msg.UTF8String);
+    fflush(stdout);
+}
+#define log(fmt, ...) partial_log(fmt, ##__VA_ARGS__)
 
 #define MAIN_ERROR_DOMAIN @"libpartial"
 
@@ -188,6 +200,8 @@ typedef struct zip64_adjusted_fields {
 - (zip_central_directory_file_header*)_fetchFileHeader:(NSString*)fileName;
 - (NSData*)_fetchCompressedFile:(zip_central_directory_file_header*)fileHeader error:(NSError**)error;
 - (NSData*)_decompressFile:(NSData*)compressedData fileHeader:(zip_central_directory_file_header*)fileHeader error:(NSError**)error;
+- (NSData*)_getBytesInRangeWithRetry:(NSRange)range error:(NSError**)error;
+- (NSData*)_getBytesInRangeChunked:(NSRange)range error:(NSError**)error;
 
 @end
 

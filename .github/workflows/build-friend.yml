@@ -1,9 +1,12 @@
-name: Build friend-fixed Dopamine-roothide (verbatim source)
+name: Build friend-fixed Dopamine-roothide + nhwj port
 
 # This workflow ONLY compiles the source that is committed to THIS repository.
-# It does not apply patches, does not inject a kernel index, and does not
-# clone the upstream repository. The bundled .github/workflows/main.yml is
-# intentionally left untouched and is not used here (it checks out upstream).
+# Three library sources carry the non-proxy hardening ported from
+# shitou6688/nhwj; all other files are byte-for-byte from the supplied archive.
+# The two static libraries are rebuilt from those sources on this runner.
+# No kernel index is injected and no CN-side kernel acquisition code exists.
+# The bundled .github/workflows/main.yml is intentionally left untouched and
+# is not used here (it checks out upstream).
 on:
   workflow_dispatch:
     inputs:
@@ -40,7 +43,7 @@ jobs:
           # already part of the supplied source archive, so no git submodule
           # operations are performed and no upstream repository is fetched.
 
-      - name: Verify the checked-out source is the untouched friend build
+      - name: Verify source (friend build + nhwj port, no proxy and no CN index)
         run: |
           set -ex
           test -f Application/Dopamine/Dependencies/libgrabkernel2.a
@@ -50,12 +53,66 @@ jobs:
           test -f BaseBin/_external/build/libgrabkernel2.a
           test -f README_FIX.md
           test -f CHANGES.patch
-          # No CN-side kernel index or injected runtime header may be present.
+
+          # Ported nhwj hardening must be present in the compiled sources.
+          grep -q 'cached_fw_candidates_'  BaseBin/_external/libgrabkernel2/src/appledb.m
+          grep -q 'sharedApiSession'      BaseBin/_external/libgrabkernel2/src/appledb.m
+          grep -q '#define CHUNK_SIZE'    BaseBin/_external/partial/src/partial.m
+          grep -q '_getBytesInRangeChunked' BaseBin/_external/partial/src/partial.m
+
+          # The abandoned CF-Worker proxy and the CN kernel index must NOT be here.
+          ! grep -R -I -E 'jumo8|kerne\.jumo8\.top|libgrabkernel2-proxy|proxy_config\.h' \
+              Application BaseBin
           test ! -e KernelIndex.plist
           test ! -e Tools/DO_CN_KernelSource.h
-          shasum -a 256 Application/Dopamine/Dependencies/libgrabkernel2.a \
-                        Application/Dopamine/Dependencies/libpartial.a
+          ! grep -R -I -E 'KernelIndex\.plist|DO_CN_KernelSource' Application BaseBin
+
           echo "APP_VERSION=$(cat ./BaseBin/_external/basebin/.version)-$(cat ./BaseBin/_external/basebin/.version-roothide)" >> "$GITHUB_ENV"
+
+      - name: Rebuild libgrabkernel2 + libpartial from the ported nhwj sources
+        run: |
+          set -ex
+          cd "$GITHUB_WORKSPACE/BaseBin/_external"
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          rm -rf build/rebuilt
+          mkdir -p build/rebuilt/arm64 build/rebuilt/arm64e
+          COMMON="-fobjc-arc -O2 -fembed-bitcode-marker -isysroot $SDK"
+          INCLUDES="-I libgrabkernel2/include -I libgrabkernel2/include/libgrabkernel2 -I partial/include"
+          for arch in arm64 arm64e; do
+            for f in partial/src/partial.m \
+                     libgrabkernel2/src/utils.m \
+                     libgrabkernel2/src/appledb.m \
+                     libgrabkernel2/src/grabkernel.m; do
+              xcrun --sdk iphoneos clang $COMMON $INCLUDES \
+                -target "$arch-apple-ios15.0" \
+                -c "$f" -o "build/rebuilt/$arch/$(basename "$f" .m).o"
+            done
+            ar rcs "build/rebuilt/libpartial-$arch.a" \
+                   "build/rebuilt/$arch/partial.o"
+            ar rcs "build/rebuilt/libgrabkernel2-$arch.a" \
+                   "build/rebuilt/$arch/utils.o" \
+                   "build/rebuilt/$arch/appledb.o" \
+                   "build/rebuilt/$arch/grabkernel.o"
+          done
+          lipo -create build/rebuilt/libpartial-arm64.a \
+                       build/rebuilt/libpartial-arm64e.a \
+                       -output build/libpartial.a
+          lipo -create build/rebuilt/libgrabkernel2-arm64.a \
+                       build/rebuilt/libgrabkernel2-arm64e.a \
+                       -output build/libgrabkernel2.a
+          cp build/libpartial.a build/libgrabkernel2.a \
+             "$GITHUB_WORKSPACE/Application/Dopamine/Dependencies/"
+          lipo -info build/libpartial.a build/libgrabkernel2.a
+
+          # The fresh archives must carry the nhwj markers and no proxy host.
+          strings -a build/libgrabkernel2.a | grep -F 'cached_fw_candidates_'
+          strings -a build/libgrabkernel2.a | grep -F '[api] >>> GET'
+          strings -a build/libpartial.a     | grep -F '[chunk]'
+          strings -a build/libpartial.a     | grep -F '[retry]'
+          ! strings -a build/libgrabkernel2.a build/libpartial.a \
+              | grep -E 'jumo8|proxy_config'
+          shasum -a 256 build/libpartial.a build/libgrabkernel2.a
+          rm -rf build/rebuilt
 
       - name: Install Procursus toolchain
         uses: dhinakg/procursus-action@main
@@ -123,13 +180,22 @@ jobs:
         if: inputs.make_release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: friend-${{ env.APP_VERSION }}-${{ github.run_number }}
-          name: Dopamine-roothide ${{ env.APP_VERSION }} (friend-fixed source, build ${{ github.run_number }})
+          tag_name: friend-nhwj-${{ env.APP_VERSION }}-${{ github.run_number }}
+          name: Dopamine-roothide ${{ env.APP_VERSION }} (friend source + nhwj port, build ${{ github.run_number }})
           body: |
-            Verbatim build of the supplied `Dopamine-roothide-src-fixed-3.0.13-30` source.
-            No source file is modified, no kernel index is injected, and no CN-side
-            kernel acquisition code is included. Kernel download uses the
-            friend-fixed libgrabkernel2 + libpartial runtime resolve only.
+            Friend-fixed `Dopamine-roothide-src-fixed-3.0.13-30` source with the
+            non-proxy hardening from `shitou6688/nhwj` ported into
+            libgrabkernel2 / libpartial, rebuilt from source on this runner.
+
+            - AppleDB lookup: shared session, 20s/30s timeouts, 2 retries,
+              bounded semaphore wait, and an NSUserDefaults cache of the
+              resolved firmware links (later launches skip api.appledb.dev).
+            - IPSW reads: 2.5 MB chunks x 8 concurrent, 2 retries per chunk,
+              Safari UA, If-Range/ETag, 200 trimming, short-read checks.
+            - The abandoned CF-Worker proxy is NOT included.
+            - No CN kernel index and no CN runtime header.
+
+            Every other file from the supplied source archive is unchanged.
           files: |
             ${{ github.workspace }}/Application/Dopamine-roothide-${{ env.APP_VERSION }}.ipa
             ${{ github.workspace }}/Application/Dopamine-roothide-${{ env.APP_VERSION }}.tipa

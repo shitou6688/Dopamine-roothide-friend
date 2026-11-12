@@ -8,7 +8,16 @@
 #import <Foundation/Foundation.h>
 #import <partial/partial.h>
 #import <zlib.h>
+#import <string.h>
+#import <dispatch/dispatch.h>
 #import "partial_private.h"
+
+// Ported from shitou6688/nhwj (_external/partial/partial.m): split large
+// reads into 2.5 MB chunks, run up to eight at a time, retry each chunk.
+#define CHUNK_SIZE (2 * 1024 * 1024 + 512 * 1024)
+#define CONCURRENT_CHUNKS 8
+#define MAX_RETRIES 2
+#define CHUNK_TIMEOUT 60.0
 
 @implementation NSValue (ZipCentralDirectoryFileHeader)
 + (NSValue*)valueWithZipCentralDirectoryFileHeader:(zip_central_directory_file_header*)fileHeader {
@@ -88,7 +97,18 @@ static NSURLSessionConfiguration* PartialSessionConfiguration(void) {
                                                    }];
     [task resume];
 
-    dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
+    // Bounded wait: a hung session must not block the caller forever.
+    NSTimeInterval waitSeconds =
+        MIN(self->_session.configuration.timeoutIntervalForResource, 180.0);
+    dispatch_time_t deadline =
+        dispatch_time(DISPATCH_TIME_NOW,
+                      (int64_t)(waitSeconds + 10.0) * NSEC_PER_SEC);
+    if (dispatch_semaphore_wait(semaphore, deadline) != 0) {
+        if (error) {
+            *error = err(@"Range request timed out");
+        }
+        return nil;
+    }
 
     if (response) {
         *response = taskResponse;
@@ -466,6 +486,115 @@ static NSURLSessionConfiguration* PartialSessionConfiguration(void) {
 
 // TODO: Stream to file or something for large files
 // TODO: Do we trust central directory or local file header? Pick one and establish it
+// Ported from shitou6688/nhwj: retry one Range slice before giving up.
+// The friend build's If-Range ETag is preserved by using the etag: variant.
+- (NSData*)_getBytesInRangeWithRetry:(NSRange)range error:(NSError**)error {
+    NSError* lastError = nil;
+    for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+        if (attempt > 0) {
+            log(@"[retry] attempt %d/%d for bytes=%lu-%lu", attempt + 1,
+                MAX_RETRIES + 1, (unsigned long)range.location,
+                (unsigned long)NSMaxRange(range) - 1);
+            [NSThread sleepForTimeInterval:0.5 * attempt];
+        }
+        NSData* data = [self _getBytesInRange:range etag:self->_etag error:&lastError];
+        if (data) return data;
+    }
+    if (error) *error = lastError;
+    return nil;
+}
+
+// Ported from shitou6688/nhwj: concurrent chunked Range download. Every chunk
+// is length-checked before being copied into the result buffer.
+- (NSData*)_getBytesInRangeChunked:(NSRange)range error:(NSError**)error {
+    if (range.length <= CHUNK_SIZE) {
+        return [self _getBytesInRangeWithRetry:range error:error];
+    }
+
+    NSUInteger totalLength = range.length;
+    NSUInteger chunkCount = (totalLength + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    log(@"[chunk] splitting %lu bytes into %lu chunks",
+        (unsigned long)totalLength, (unsigned long)chunkCount);
+
+    NSMutableData* result = [NSMutableData dataWithLength:totalLength];
+    uint8_t* buffer = (uint8_t*)result.mutableBytes;
+    dispatch_group_t group = dispatch_group_create();
+    __block BOOL failed = NO;
+    __block NSError* chunkError = nil;
+
+    NSUInteger batchStart = 0;
+    while (batchStart < chunkCount) {
+        BOOL stop = NO;
+        @synchronized(self) { stop = failed; }
+        if (stop) break;
+
+        NSUInteger batchEnd = MIN(batchStart + (NSUInteger)CONCURRENT_CHUNKS, chunkCount);
+        for (NSUInteger i = batchStart; i < batchEnd; i++) {
+            NSUInteger chunkStart = range.location + i * CHUNK_SIZE;
+            NSUInteger chunkLength = MIN((NSUInteger)CHUNK_SIZE, NSMaxRange(range) - chunkStart);
+            NSRange chunkRange = NSMakeRange(chunkStart, chunkLength);
+            NSUInteger writeOffset = i * CHUNK_SIZE;
+
+            dispatch_group_enter(group);
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                @autoreleasepool {
+                    BOOL alreadyFailed = NO;
+                    @synchronized(self) { alreadyFailed = failed; }
+                    if (alreadyFailed) {
+                        dispatch_group_leave(group);
+                        return;
+                    }
+
+                    NSError* localError = nil;
+                    NSData* chunkData = [self _getBytesInRangeWithRetry:chunkRange
+                                                                  error:&localError];
+                    if (!chunkData || chunkData.length != chunkLength) {
+                        @synchronized(self) {
+                            if (!failed) {
+                                failed = YES;
+                                chunkError = err(@"Failed to download chunk %lu (bytes=%lu-%lu): %@",
+                                                 (unsigned long)i,
+                                                 (unsigned long)chunkRange.location,
+                                                 (unsigned long)NSMaxRange(chunkRange) - 1,
+                                                 localError.localizedDescription ?: @"short read");
+                            }
+                        }
+                        dispatch_group_leave(group);
+                        return;
+                    }
+
+                    memcpy(buffer + writeOffset, chunkData.bytes, chunkLength);
+                    log(@"[chunk] %lu/%lu done (%lu bytes)", (unsigned long)(i + 1),
+                        (unsigned long)chunkCount, (unsigned long)chunkData.length);
+                    dispatch_group_leave(group);
+                }
+            });
+        }
+
+        dispatch_time_t deadline =
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(CHUNK_TIMEOUT * NSEC_PER_SEC));
+        if (dispatch_group_wait(group, deadline) != 0) {
+            @synchronized(self) {
+                failed = YES;
+                chunkError = err(@"Chunked download timed out after %.0f seconds",
+                                 CHUNK_TIMEOUT);
+            }
+            break;
+        }
+        batchStart = batchEnd;
+    }
+
+    @synchronized(self) {
+        if (failed) {
+            if (error) *error = chunkError;
+            return nil;
+        }
+    }
+    log(@"[chunk] all %lu chunks downloaded (%lu bytes)",
+        (unsigned long)chunkCount, (unsigned long)totalLength);
+    return result;
+}
+
 - (NSData*)_fetchCompressedFile:(zip_central_directory_file_header*)fileHeader error:(NSError**)error {
     if (fileHeader->flags & ZIP_FLAG_ENCRYPTED) {
         log(@"File is encrypted!");
@@ -524,7 +653,7 @@ static NSURLSessionConfiguration* PartialSessionConfiguration(void) {
         return [NSData data];
     }
 
-    NSData* compressedFileData = [self _getBytesInRange:compressedFileRange error:error];
+    NSData* compressedFileData = [self _getBytesInRangeChunked:compressedFileRange error:error];
     if (!compressedFileData) {
         log(@"Failed to fetch compressed file data!");
         return nil;
